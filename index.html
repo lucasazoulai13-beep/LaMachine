@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Guetteur pump.fun</title>
+<style>
+:root{--bg:#eef2f4;--card:#fff;--ink:#10212b;--soft:#556973;--line:#cfdae0;--go:#08705a;--bad:#b3261e;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1a21;--card:#16262f;--ink:#e6eff2;--soft:#9db0b9;--line:#2b414d;--go:#3fc7a3;--bad:#ff8a80;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:34rem;margin:auto;padding:1rem}
+h1{font-size:1.6rem;margin:.2rem 0}h2{font-size:1.1rem}
+button,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:.4rem;padding:.55rem .7rem}
+button.buy{background:var(--go);border-color:var(--go);color:var(--card);font-weight:700}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin:.8rem 0}
+.grid input{width:100%;box-sizing:border-box}
+article{background:var(--card);border-left:.35rem solid var(--go);padding:.7rem;margin:.5rem 0;overflow-wrap:anywhere}
+article.risk{border-color:var(--bad)}
+small{color:var(--soft);display:block;margin:.2rem 0 .5rem}
+a{color:var(--go)}
+#status{min-height:1.4em;font-weight:600;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Guetteur pump.fun</h1>
+<div class="row">
+  <button id="wallet">Connecter Phantom</button>
+  <button id="run">Démarrer le flux</button>
+  <label><input type="checkbox" id="sim" checked> Simulation</label>
+</div>
+<div class="grid">
+  <label>Achat (SOL)<input id="amount" type="number" value="0.01" step="0.01" min="0.001"></label>
+  <label>Glissement (%)<input id="slip" type="number" value="10" min="1" max="30"></label>
+  <label>Part créateur max (%)<input id="max" type="number" value="5" min="0"></label>
+</div>
+<p id="status" role="status">Simulation active : aucun ordre réel ne part.</p>
+<h2>Mes achats</h2>
+<div id="mine"></div>
+<h2>Nouveaux tokens</h2>
+<div id="feed"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
+<script>
+const MAX_SOL = 0.1; // plafond de sécurité par achat
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const creators = {}, tickers = {};
+let me = null, ws = null, running = false, busy = false, mine = [];
+try { mine = JSON.parse(localStorage.getItem('mine')) || []; } catch {}
+
+// textContent uniquement : les noms de tokens viennent d'inconnus
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function button(text, fn, cls) {
+  const b = el('button', text, cls);
+  b.onclick = fn;
+  return b;
+}
+function links(mint) {
+  const a = el('a', 'Voir sur pump.fun');
+  a.href = 'https://pump.fun/coin/' + mint;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  return a;
+}
+function save() {
+  try { localStorage.setItem('mine', JSON.stringify(mine)); } catch {}
+  $('mine').replaceChildren(...mine.map(p => {
+    const c = el('article');
+    c.append(el('b', p.symbol + (p.sim ? ' (simulation)' : '')), el('small', p.mint));
+    const r = el('div', '', 'row');
+    r.append(button('Vendre 100 %', () => order('sell', p)), links(p.mint));
+    c.append(r);
+    return c;
+  }));
+}
+
+async function order(action, t) {
+  if (busy) return;
+  const sim = action === 'buy' ? $('sim').checked : t.sim;
+  const sol = Number($('amount').value);
+  const slip = Number($('slip').value);
+  if (action === 'buy' && !(sol > 0 && sol <= MAX_SOL)) return say('Montant entre 0 et ' + MAX_SOL + ' SOL.');
+  if (!(slip >= 1 && slip <= 30)) return say('Glissement entre 1 et 30 %.');
+  if (!sim && !me) return say('Connecte d’abord Phantom.');
+  const what = action === 'buy' ? 'Acheter ' + sol + ' SOL de ' : 'Vendre 100 % de ';
+  if (!confirm(what + t.symbol + (sim ? ' (simulation)' : ' pour de vrai') + ' ?\n' + t.mint)) return;
+  busy = true;
+  try {
+    if (!sim) {
+      say('Préparation de l’ordre…');
+      const res = await fetch('https://pumpportal.fun/api/trade-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          publicKey: me, action, mint: t.mint,
+          amount: action === 'buy' ? sol : '100%',
+          denominatedInSol: action === 'buy' ? 'true' : 'false',
+          slippage: slip, priorityFee: 0.00005, pool: 'auto'
+        })
+      });
+      if (!res.ok) throw new Error('PumpPortal a refusé (' + res.status + ')');
+      const tx = solanaWeb3.VersionedTransaction.deserialize(new Uint8Array(await res.arrayBuffer()));
+      const keys = tx.message.staticAccountKeys;
+      if (keys[0].toBase58() !== me || tx.message.header.numRequiredSignatures !== 1) throw new Error('Transaction inattendue, bloquée');
+      const { signature } = await window.phantom.solana.signAndSendTransaction(tx);
+      say('Envoyé, pas encore confirmé. Vérifie sur solscan.io : ' + signature);
+    } else say('Ordre simulé, rien n’a été envoyé.');
+    if (action === 'buy') mine.unshift({ mint: t.mint, symbol: t.symbol, sim });
+    else if (sim) mine = mine.filter(p => p !== t);
+    save();
+  } catch (e) {
+    say('Échec : ' + e.message);
+  } finally {
+    busy = false;
+  }
+}
+
+function show(d) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(d.mint || '')) return;
+  const symbol = String(d.symbol || '?').slice(0, 16);
+  const share = Number(d.initialBuy || 0) / 1e7; // % sur 1 milliard
+  const sameCreator = creators[d.traderPublicKey] = (creators[d.traderPublicKey] || 0) + 1;
+  const sameTicker = tickers[symbol.toUpperCase()] = (tickers[symbol.toUpperCase()] || 0) + 1;
+  if (share > Number($('max').value)) return;
+  const warn = [];
+  if (sameCreator > 1) warn.push('créateur déjà vu ' + sameCreator + ' fois');
+  if (sameTicker > 1) warn.push('sigle copié');
+  const c = el('article', '', warn.length ? 'risk' : '');
+  c.append(
+    el('b', symbol + ' · ' + String(d.name || '').slice(0, 40)),
+    el('small', 'Créateur ' + share.toFixed(1) + ' % | capitalisation ' + Number(d.marketCapSol || 0).toFixed(1) + ' SOL | ' + new Date().toLocaleTimeString('fr-FR') + (warn.length ? ' | Attention : ' + warn.join(', ') : ''))
+  );
+  const r = el('div', '', 'row');
+  r.append(button('Acheter', () => order('buy', { mint: d.mint, symbol }), 'buy'), links(d.mint));
+  c.append(r);
+  $('feed').prepend(c);
+  while ($('feed').children.length > 30) $('feed').lastChild.remove();
+}
+
+function connect() {
+  ws = new WebSocket('wss://pumpportal.fun/api/data');
+  ws.onopen = () => { ws.send(JSON.stringify({ method: 'subscribeNewToken' })); say('Flux en direct.'); };
+  ws.onmessage = m => { try { show(JSON.parse(m.data)); } catch {} };
+  ws.onclose = () => { if (running) { say('Connexion perdue, nouvel essai…'); setTimeout(() => running && ws.readyState === 3 && connect(), 3000); } };
+}
+$('run').onclick = () => {
+  running = !running;
+  $('run').textContent = running ? 'Mettre en pause' : 'Démarrer le flux';
+  if (running) connect(); else { ws.close(); say('En pause.'); }
+};
+$('wallet').onclick = async () => {
+  const p = window.phantom && window.phantom.solana;
+  if (!p) return say('Ouvre cette page dans le navigateur de l’appli Phantom.');
+  try {
+    me = (await p.connect()).publicKey.toString();
+    $('wallet').textContent = 'Wallet ' + me.slice(0, 4) + '…' + me.slice(-4);
+    p.on('accountChanged', () => location.reload());
+  } catch { say('Connexion refusée.'); }
+};
+save();
+</script>
+</body>
+</html>
